@@ -1,0 +1,5 @@
+# local-only fallback: vendored _gi_cairo binary for systems without python3-gi-cairo
+vendor/
+__pycache__/
+*.pyc
+.DS_Store
