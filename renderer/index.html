@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="stage">
+  <div id="card">
+    <svg id="scene" xmlns="http://www.w3.org/2000/svg" width="340" height="760" viewBox="0 0 340 760">
+      <defs id="defs">
+        <linearGradient id="hdrDiv" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0" stop-color="#fff" stop-opacity="0.02"/>
+          <stop offset="0.5" stop-color="#fff" stop-opacity="0.09"/>
+          <stop offset="1" stop-color="#fff" stop-opacity="0.02"/>
+        </linearGradient>
+        <linearGradient id="gCpuFill" x1="0" y1="0" x2="0" y2="1">
+          <stop id="cpuFillS0" offset="0" stop-color="#22D3EE" stop-opacity="0.30"/>
+          <stop id="cpuFillS1" offset="1" stop-color="#22D3EE" stop-opacity="0.02"/>
+        </linearGradient>
+        <linearGradient id="gCpuStroke" x1="0" y1="0" x2="1" y2="0">
+          <stop id="cpuStrkS0" offset="0" stop-color="#22D3EE"/>
+          <stop id="cpuStrkS1" offset="1" stop-color="#3B82F6"/>
+        </linearGradient>
+        <linearGradient id="gNetDownFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#2DD4BF" stop-opacity="0.40"/>
+          <stop offset="1" stop-color="#2DD4BF" stop-opacity="0.03"/>
+        </linearGradient>
+        <linearGradient id="gNetUpFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#FB923C" stop-opacity="0.03"/>
+          <stop offset="1" stop-color="#FB923C" stop-opacity="0.38"/>
+        </linearGradient>
+      </defs>
+
+      <!-- ================= 完整卡片 ================= -->
+      <g id="full">
+        <!-- header -->
+        <circle class="dot-outer" cx="23" cy="28" r="6"/>
+        <circle class="dot-inner" cx="23" cy="28" r="3.1"/>
+        <text x="35" y="33" font-size="14.5" font-weight="600" fill="rgba(244,247,252,0.97)">系统监控</text>
+        <text id="clock" x="240" y="32.5" text-anchor="end" font-size="12" font-weight="500" fill="rgba(217,225,237,0.62)">--:--</text>
+        <line x1="18" y1="50" x2="322" y2="50" stroke="url(#hdrDiv)" stroke-width="1"/>
+
+        <!-- CPU hero -->
+        <circle cx="64" cy="126" r="41" fill="none" stroke="rgba(255,255,255,0.065)" stroke-width="8"/>
+        <circle id="cpuRing" cx="64" cy="126" r="41" fill="none" stroke="url(#gr_cyanBlue)" stroke-width="8"
+                stroke-linecap="round" pathLength="100" stroke-dasharray="0 100" transform="rotate(-90 64 126)"/>
+        <text id="cpuPct" x="64" y="125.5" text-anchor="middle" font-size="23" font-weight="700" fill="rgba(250,252,254,0.98)">0%</text>
+        <text x="64" y="144.5" text-anchor="middle" font-size="9" font-weight="600" fill="rgba(209,218,233,0.48)">CPU</text>
+
+        <text x="136" y="95" font-size="10" font-weight="500" fill="rgba(209,218,233,0.46)">核心</text>
+        <text id="mv0" x="136" y="116" font-size="13.5" font-weight="600" fill="rgba(244,247,252,0.96)">--</text>
+        <text x="236" y="95" font-size="10" font-weight="500" fill="rgba(209,218,233,0.46)">队列</text>
+        <text id="mv1" x="236" y="116" font-size="13.5" font-weight="600" fill="rgba(244,247,252,0.96)">--</text>
+        <text x="136" y="136" font-size="10" font-weight="500" fill="rgba(209,218,233,0.46)">线程</text>
+        <text id="mv2" x="136" y="157" font-size="13.5" font-weight="600" fill="rgba(244,247,252,0.96)">--</text>
+        <text x="236" y="136" font-size="10" font-weight="500" fill="rgba(209,218,233,0.46)">进程</text>
+        <text id="mv3" x="236" y="157" font-size="13.5" font-weight="600" fill="rgba(244,247,252,0.96)">--</text>
+
+        <!-- CPU sparkline -->
+        <text x="18" y="191" font-size="10.5" font-weight="500" fill="rgba(217,225,237,0.66)">CPU 负载</text>
+        <text x="322" y="191" text-anchor="end" font-size="10" font-weight="400" fill="rgba(209,218,233,0.40)">过去 60 秒</text>
+        <path id="cpuFill" fill="url(#gCpuFill)" d=""/>
+        <path id="cpuLine" fill="none" stroke="url(#gCpuStroke)" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" d=""/>
+        <line x1="18" y1="248.5" x2="322" y2="248.5" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+        <circle id="cpuEndOuter" cx="322" cy="248" r="4.8" fill="rgba(34,211,238,0.22)"/>
+        <circle id="cpuEndInner" cx="322" cy="248" r="2.2" fill="#F5FAFF"/>
+
+        <!-- per-core strip -->
+        <text x="18" y="267" font-size="10" font-weight="500" fill="rgba(209,218,233,0.46)">各核心</text>
+        <text id="coreCap" x="322" y="267" text-anchor="end" font-size="10" font-weight="400" fill="rgba(209,218,233,0.42)">全部空闲</text>
+        <g id="coreBars"></g>
+        <line x1="18" y1="304" x2="322" y2="304" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
+
+        <!-- memory -->
+        <text id="memTitle" x="18" y="326" font-size="13" font-weight="600" fill="rgba(242,247,252,0.95)">内存</text>
+        <text id="memPct" x="49" y="326" font-size="13" font-weight="600" fill="rgba(167,139,250,0.95)">0%</text>
+        <text x="322" y="326" text-anchor="end" font-size="12.5">
+          <tspan id="memUsed" font-weight="600" fill="rgba(242,247,252,0.93)">0.0</tspan><tspan id="memTotal" font-weight="400" fill="rgba(217,225,237,0.58)"> / 0.0 GB</tspan>
+        </text>
+        <rect x="18" y="339" width="304" height="6" rx="3" fill="rgba(255,255,255,0.075)"/>
+        <rect id="memBar" x="18" y="339" width="0" height="6" rx="3" fill="url(#g_violetIndigo)"/>
+        <text id="commitText" x="18" y="362" font-size="10" font-weight="400" fill="rgba(209,218,233,0.42)">提交 0.0 / 0.0 GB</text>
+        <text id="availText" x="322" y="362" text-anchor="end" font-size="10" font-weight="400" fill="rgba(209,218,233,0.42)">可用 0.0 GB</text>
+
+        <!-- network -->
+        <text x="18" y="391" font-size="13" font-weight="600" fill="rgba(242,247,252,0.95)">网络</text>
+        <g id="ifaceChip">
+          <rect id="ifaceChipBg" x="270" y="377.5" width="52" height="19" rx="9.5" fill="rgba(255,255,255,0.065)" stroke="rgba(255,255,255,0.055)" stroke-width="1"/>
+          <text id="ifaceText" x="296" y="391" text-anchor="middle" font-size="10" font-weight="500" fill="rgba(217,225,237,0.70)">--</text>
+        </g>
+        <text id="downArrow" x="18" y="420" font-size="14.5" font-weight="700" fill="rgba(45,212,191,0.95)">↓</text>
+        <text id="downText" x="32" y="420" font-size="16" font-weight="700" fill="rgba(45,212,191,0.98)">0 B/s</text>
+        <text id="upArrow" x="294" y="420" font-size="12" font-weight="700" fill="rgba(251,146,60,0.95)">↑</text>
+        <text id="upText" x="322" y="420" text-anchor="end" font-size="12.5" font-weight="600" fill="rgba(251,146,60,0.95)">0 B/s</text>
+        <path id="netDownFill" fill="url(#gNetDownFill)" d=""/>
+        <path id="netUpFill" fill="url(#gNetUpFill)" d=""/>
+        <path id="netDownLine" fill="none" stroke="#2DD4BF" stroke-width="1.6" stroke-linejoin="round" d=""/>
+        <path id="netUpLine" fill="none" stroke="#FB923C" stroke-width="1.6" stroke-linejoin="round" d=""/>
+        <line x1="18" y1="458.5" x2="322" y2="458.5" stroke="rgba(255,255,255,0.09)" stroke-width="1"/>
+        <line x1="18" y1="495" x2="322" y2="495" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
+
+        <!-- footer tiles -->
+        <g id="tileDisk">
+          <rect x="18" y="508" width="147" height="66" rx="12" fill="rgba(255,255,255,0.045)"/>
+          <rect x="18.5" y="508.5" width="146" height="65" rx="11.5" fill="none" stroke="rgba(255,255,255,0.055)" stroke-width="1"/>
+          <text x="29" y="529" font-size="10.5" font-weight="500" fill="rgba(209,218,233,0.55)">磁盘 /</text>
+          <text id="diskTopRight" x="154" y="529" text-anchor="end" font-size="10" font-weight="400" fill="rgba(209,218,233,0.48)"></text>
+          <text id="diskBig" x="29" y="554" font-size="19" font-weight="700" fill="rgba(242,247,252,0.97)">0%</text>
+          <text id="diskRightMain" x="154" y="554" text-anchor="end" font-size="10.5" font-weight="400" fill="rgba(217,225,237,0.60)">可用 0 GB</text>
+          <rect x="29" y="560" width="125" height="5" rx="2.5" fill="rgba(255,255,255,0.08)"/>
+          <rect id="diskBar" x="29" y="560" width="0" height="5" rx="2.5" fill="url(#g_greenTeal)"/>
+        </g>
+        <g id="tileGpu">
+          <rect x="175" y="508" width="147" height="66" rx="12" fill="rgba(255,255,255,0.045)"/>
+          <rect x="175.5" y="508.5" width="146" height="65" rx="11.5" fill="none" stroke="rgba(255,255,255,0.055)" stroke-width="1"/>
+          <text x="186" y="529" font-size="10.5" font-weight="500" fill="rgba(209,218,233,0.55)">显卡</text>
+          <text id="gpuTopRight" x="311" y="529" text-anchor="end" font-size="10" font-weight="400" fill="rgba(209,218,233,0.48)"></text>
+          <text id="gpuBig" x="186" y="554" font-size="19" font-weight="700" fill="rgba(242,247,252,0.97)">--</text>
+          <text id="gpuRightMain" x="311" y="554" text-anchor="end" font-size="10.5" font-weight="400" fill="rgba(217,225,237,0.60)"></text>
+          <rect x="186" y="560" width="125" height="5" rx="2.5" fill="rgba(255,255,255,0.08)"/>
+          <rect id="gpuBar" x="186" y="560" width="0" height="5" rx="2.5" fill="url(#g_greenTeal)"/>
+        </g>
+
+        <!-- disk I/O -->
+        <text x="18" y="593" font-size="10" font-weight="500" fill="rgba(209,218,233,0.46)">磁盘 I/O</text>
+        <text id="diskReadText" x="65" y="593" font-size="10.5" font-weight="600" fill="rgba(45,212,191,0.90)">读 0 B/s</text>
+        <text id="diskWriteText" x="140" y="593" font-size="10.5" font-weight="600" fill="rgba(251,146,60,0.90)">写 0 B/s</text>
+        <text id="diskBusyText" x="322" y="593" text-anchor="end" font-size="10" font-weight="400" fill="rgba(209,218,233,0.42)">磁盘忙碌 0%</text>
+        <line x1="18" y1="605" x2="322" y2="605" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
+
+        <!-- process top -->
+        <text x="18" y="628" font-size="13" font-weight="600" fill="rgba(242,247,252,0.95)">进程 TOP</text>
+        <text id="procTotal" x="80" y="629" font-size="10" font-weight="400" fill="rgba(209,218,233,0.42)">共 0 个</text>
+        <g id="chips"></g>
+        <g id="procRows"></g>
+      </g>
+
+      <!-- ================= 收起的迷你条 ================= -->
+      <g id="mini" style="display:none">
+        <circle class="dot-outer" cx="24" cy="28" r="6"/>
+        <circle class="dot-inner" cx="24" cy="28" r="3.1"/>
+        <text id="mCpuLbl" x="35" y="33" font-size="9.5" font-weight="500" fill="rgba(217,225,237,0.58)">CPU</text>
+        <text id="mCpuVal" x="58" y="33" font-size="13" font-weight="700" fill="rgba(244,247,252,0.96)">0%</text>
+        <text id="mMemLbl" x="90" y="33" font-size="9.5" font-weight="500" fill="rgba(217,225,237,0.58)">内存</text>
+        <text id="mMemVal" x="112" y="33" font-size="13" font-weight="700" fill="rgba(244,247,252,0.96)">0%</text>
+        <text id="mDownArr" x="148" y="33" font-size="10.5" font-weight="700" fill="rgba(45,212,191,0.95)">↓</text>
+        <text id="mDownVal" x="158" y="33" font-size="10.5" font-weight="600" fill="rgba(45,212,191,0.95)">0B/s</text>
+        <text id="mUpArr" x="210" y="33" font-size="10.5" font-weight="700" fill="rgba(251,146,60,0.95)">↑</text>
+        <text id="mUpVal" x="220" y="33" font-size="10.5" font-weight="600" fill="rgba(251,146,60,0.95)">0B/s</text>
+      </g>
+
+      <!-- ================= 右上角按钮（两种形态共用） ================= -->
+      <g id="buttons">
+        <g class="btn clickable" id="btnPin">
+          <rect class="btn-bg" x="248" y="16" width="24" height="24" rx="8"/>
+          <g class="pin-ico" transform="translate(260,28)">
+            <line class="pin-line" x1="0" y1="1" x2="0" y2="5.6"/>
+            <line class="pin-line" x1="-4.6" y1="-4.4" x2="4.6" y2="-4.4"/>
+            <path class="pin-body" d="M-3,-3.3 L3,-3.3 L2,1.4 L-2,1.4 Z"/>
+          </g>
+        </g>
+        <g class="btn clickable" id="btnCollapse">
+          <rect class="btn-bg" x="274" y="16" width="24" height="24" rx="8"/>
+          <g class="btn-ico collapse-ico" id="collapseIco" transform="translate(286,28)">
+            <polyline points="-4.4,2.2 0,-2.2 4.4,2.2"/>
+          </g>
+        </g>
+        <g class="btn clickable btn-close" id="btnClose">
+          <rect class="btn-bg" x="300" y="16" width="24" height="24" rx="8"/>
+          <g class="btn-ico" transform="translate(312,28)">
+            <line x1="-4.2" y1="-4.2" x2="4.2" y2="4.2"/>
+            <line x1="4.2" y1="-4.2" x2="-4.2" y2="4.2"/>
+          </g>
+        </g>
+      </g>
+    </svg>
+  </div>
+</div>
+<script src="renderer.js"></script>
+</body>
+</html>

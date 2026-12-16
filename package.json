@@ -1,0 +1,14 @@
+{
+  "name": "desktop-monitor-widget",
+  "version": "2.0.0",
+  "description": "常驻桌面的系统监控挂件（Windows 版 Electron 实现；Linux 原版见 monitor_widget.py）",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron ."
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^45.7.0"
+  }
+}

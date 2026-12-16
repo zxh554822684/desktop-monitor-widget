@@ -3,3 +3,9 @@ vendor/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Windows (Electron) dependencies / build artifacts
+node_modules/
+dist/
+out/
+*.log
