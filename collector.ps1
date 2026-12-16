@@ -6,7 +6,8 @@
 
 param(
     [int]$IntervalMs = 1000,
-    [int]$NicRefreshEvery = 15
+    [int]$NicRefreshEvery = 15,
+    [string]$GpuWatchFile = ''
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -37,48 +38,44 @@ try {
 }
 
 # --------------------------------------------------------------------------
-#  Primary physical network adapter (default-route one if it is physical)
+#  Primary physical network adapter with a default gateway (pure .NET, fast)
 # --------------------------------------------------------------------------
-$script:nicAlias = $null
-$script:nicDesc = ''
-$script:nicName = '--'
 $script:nicIf = $null
+$script:nicName = '--'
+$VirtualNicPattern = 'VMware|Hyper-V|vEthernet|Virtual|TAP-|TAP |Bluetooth|Loopback|Pseudo|WAN Miniport|Npcap|Oray|GameViewer|ZeroTier|Tailscale|WireGuard|Wintun|Mihomo|Clash|Teredo|IP-HTTPS|6to4|Kernel Debug|Wi-Fi Direct|SSTP|IKEv2|L2TP|PPTP|PPPOE'
 
 function Resolve-Nic {
-    $pick = $null
-    $phys = @(Get-NetAdapter -Physical | Where-Object {
-        $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Bluetooth'
-    })
-    $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' |
-        Sort-Object { [int]$_.RouteMetric + [int]$_.InterfaceMetric })
-    foreach ($r in $routes) {
-        $m = $phys | Where-Object { $_.ifIndex -eq $r.InterfaceIndex } | Select-Object -First 1
-        if ($m) { $pick = $m; break }
-    }
-    if (-not $pick -and $phys.Count -gt 0) {
-        $pick = $phys | Where-Object { $_.LinkSpeed -ne '0 bps' } | Select-Object -First 1
-    }
-    if (-not $pick -and $phys.Count -gt 0) { $pick = $phys[0] }
-    if ($pick) {
-        $script:nicAlias = [string]$pick.Name
-        $script:nicDesc = [string]$pick.InterfaceDescription
-        $d = $script:nicDesc
-        if ($d -match 'Wi-Fi 6E? AX(\d+)') { $script:nicName = "Wi-Fi 6 AX$($Matches[1])" }
-        elseif ($d -match 'Realtek.*?([\d.]+)\s?GbE') { $script:nicName = "$($Matches[1])GbE" }
-        elseif ($script:nicAlias -match '^[\x20-\x7E]+$') { $script:nicName = $script:nicAlias }
-        else { $script:nicName = 'Ethernet' }
-        $script:nicIf = $null
-        foreach ($ni in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
-            if ($ni.Name -eq $script:nicAlias -and $ni.Description -eq $script:nicDesc) {
-                $script:nicIf = $ni
-                break
+    $best = $null
+    foreach ($ni in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($ni.OperationalStatus -ne 'Up') { continue }
+        $t = [string]$ni.NetworkInterfaceType
+        if ($t -eq 'Loopback' -or $t -eq 'Tunnel' -or $t -eq 'Ppp') { continue }
+        $d = [string]$ni.Description
+        if ($d -match $VirtualNicPattern) { continue }
+        if ($ni.Name -match '-0000$') { continue }
+        $hasGw = $false
+        try {
+            foreach ($g in $ni.GetIPProperties().GatewayAddresses) {
+                if ($g.Address -and $g.Address.ToString() -ne '0.0.0.0') { $hasGw = $true; break }
             }
-        }
-    } else {
-        $script:nicAlias = $null
+        } catch {}
+        $rank = 0
+        if (-not $hasGw) { $rank += 10 }
+        if ($t -ne 'Ethernet' -and $t -ne 'GigabitEthernet' -and $t -ne 'FastEthernet') { $rank += 1 }
+        if (-not $best -or $rank -lt $best.rank) { $best = @{ ni = $ni; rank = $rank } }
+    }
+    if (-not $best) {
         $script:nicIf = $null
         $script:nicName = '--'
+        return
     }
+    $ni = $best.ni
+    $script:nicIf = $ni
+    $d = [string]$ni.Description
+    if ($d -match 'Wi-Fi 6E? AX(\d+)') { $script:nicName = "Wi-Fi 6 AX$($Matches[1])" }
+    elseif ($d -match 'Realtek.*?([\d.]+)\s?GbE') { $script:nicName = "$($Matches[1])GbE" }
+    elseif ([string]$ni.Name -match '^[\x20-\x7E]+$') { $script:nicName = [string]$ni.Name }
+    else { $script:nicName = 'Ethernet' }
 }
 
 # System disk model label + CPU core/thread counts, resolved once on the first tick
@@ -110,8 +107,8 @@ function Resolve-StaticInfo {
 $tick = 0
 while ($true) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    if (-not $script:diskLabel -and $tick -eq 0) { Resolve-StaticInfo }
-    if (-not $script:nicAlias -or ($tick % $NicRefreshEvery) -eq 0) { Resolve-Nic }
+    if ($tick -eq 0) { Resolve-Nic; Resolve-StaticInfo }
+    elseif ((-not $script:nicIf) -or ($tick % $NicRefreshEvery) -eq 0) { Resolve-Nic }
 
     # ---- network cumulative bytes (.NET, ~1 ms) --------------------------
     $rx = [int64]0
@@ -149,49 +146,53 @@ while ($true) {
     }
 
     # ---- per-process GPU memory (dedicated + shared), keyed by pid --------
-    $gpu = New-Object System.Collections.ArrayList
-    $rawGpu = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory
-    foreach ($g in $rawGpu) {
-        if ($g.Name -match '^pid_(\d+)_') {
-            $gpid = [int]$Matches[1]
-            $ded = [int64]$g.DedicatedUsage
-            $shr = [int64]$g.SharedUsage
-            if (($ded + $shr) -gt 1048576) {
-                [void]$gpu.Add(@($gpid, $ded, $shr))
+    # The WMI GPU class is the most expensive query, so scan it every 4th tick,
+    # or every tick while the widget's GPU ranking tab is open (sentinel file).
+    $gpuJson = 'null'
+    $watchGpu = $GpuWatchFile -and (Test-Path -LiteralPath $GpuWatchFile)
+    if ($watchGpu -or (($tick % 4) -eq 0)) {
+        $gsb = New-Object System.Text.StringBuilder 256
+        $rawGpu = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory
+        foreach ($g in $rawGpu) {
+            if ($g.Name -match '^pid_(\d+)_') {
+                $ded = [int64]$g.DedicatedUsage
+                $shr = [int64]$g.SharedUsage
+                if (($ded + $shr) -gt 1048576) {
+                    if ($gsb.Length -gt 0) { [void]$gsb.Append(',') }
+                    [void]$gsb.Append('[').Append([int]$Matches[1]).Append(',').Append($ded).Append(',').Append($shr).Append(']')
+                }
             }
         }
+        $gpuJson = '[' + $gsb.ToString() + ']'
     }
 
-    # ---- process table ----------------------------------------------------
-    $procs = New-Object System.Collections.ArrayList
-    foreach ($p in (Get-Process)) {
-        $ws = [int64]$p.WorkingSet64
-        $cpu = 0.0
-        if ($null -ne $p.CPU) { $cpu = [double]$p.CPU }
-        [void]$procs.Add(@([int]$p.Id, [string]$p.ProcessName, $ws, [math]::Round($cpu, 3)))
+    # ---- process table: scanned every 2nd tick to halve its CPU cost ------
+    $procsJson = 'null'
+    if (($tick % 2) -eq 0) {
+        $inv = [System.Globalization.CultureInfo]::InvariantCulture
+        $psb = New-Object System.Text.StringBuilder 18000
+        foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+            $ws = [int64]$p.WorkingSet64
+            $cpu = 0.0
+            if ($null -ne $p.CPU) { $cpu = [double]$p.CPU }
+            $nm = [string]$p.ProcessName
+            if ($nm.IndexOfAny([char[]]@('\', '"')) -ge 0) { $nm = $nm.Replace('\', '\\').Replace('"', '\"') }
+            if ($psb.Length -gt 0) { [void]$psb.Append(',') }
+            [void]$psb.Append('[').Append([int]$p.Id).Append(',"').Append($nm).Append('",').Append($ws).Append(',').Append([math]::Round($cpu, 3).ToString($inv)).Append(']')
+        }
+        $procsJson = '[' + $psb.ToString() + ']'
     }
 
-    $o = [ordered]@{
-        t            = [DateTimeOffset]::Now.ToUnixTimeMilliseconds()
-        nic          = $script:nicName
-        disk         = $script:diskLabel
-        ncore        = $script:nCore
-        nthr         = $script:nThread
-        rx           = $rx
-        tx           = $tx
-        thr          = $thr
-        q            = $q
-        availMB      = $availMB
-        commitB      = $commitB
-        commitLimitB = $commitLimitB
-        rd           = $rd
-        wr           = $wr
-        busy         = $busy
-        gpu          = @($gpu)
-        procs        = @($procs)
-    }
-    $json = $o | ConvertTo-Json -Compress -Depth 5
-    [Console]::Out.WriteLine($json)
+    $sb = New-Object System.Text.StringBuilder 20000
+    [void]$sb.Append('{"t":').Append([DateTimeOffset]::Now.ToUnixTimeMilliseconds())
+    [void]$sb.Append(',"nic":"').Append($script:nicName).Append('","disk":"').Append($script:diskLabel).Append('"')
+    [void]$sb.Append(',"ncore":').Append($script:nCore).Append(',"nthr":').Append($script:nThread)
+    [void]$sb.Append(',"rx":').Append($rx).Append(',"tx":').Append($tx)
+    [void]$sb.Append(',"thr":').Append($thr).Append(',"q":').Append($q)
+    [void]$sb.Append(',"availMB":').Append($availMB).Append(',"commitB":').Append($commitB).Append(',"commitLimitB":').Append($commitLimitB)
+    [void]$sb.Append(',"rd":').Append($rd).Append(',"wr":').Append($wr).Append(',"busy":').Append($busy)
+    [void]$sb.Append(',"gpu":').Append($gpuJson).Append(',"procs":').Append($procsJson).Append('}')
+    [Console]::Out.WriteLine($sb.ToString())
     [Console]::Out.Flush()
 
     $tick++

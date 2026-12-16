@@ -300,6 +300,12 @@
 
     // ---------------- header ----------------
     $('clock').textContent = s.clock || '--:--';
+    // breathing live dot, advanced once per second alongside the data
+    const pulse = 0.5 + 0.5 * Math.sin(Date.now() / 1000 * 2.2);
+    for (const dot of document.querySelectorAll('.dot-outer')) {
+      dot.setAttribute('r', (6.0 + 1.0 * pulse).toFixed(2));
+      dot.setAttribute('opacity', (0.13 + 0.08 * pulse).toFixed(3));
+    }
 
     // ---------------- CPU hero ----------------
     const cpuKey = stateKey('cpu', s.cpu_pct);
@@ -535,7 +541,15 @@
     $('collapseIco').setAttribute('transform',
       uiState.collapsed ? 'translate(286,28) scale(1,-1)' : 'translate(286,28)');
     $('btnPin').classList.toggle('active', uiState.mode === 'top');
-    if (lastState) update(lastState);
+    if (lastState) {
+      // keep the cached snapshot's ui block in sync so the immediate re-render
+      // reflects the new ui instead of the previous tick's values
+      lastState.ui = {
+        collapsed: uiState.collapsed, mode: uiState.mode,
+        proc_mode: uiState.proc_mode, proc_rows: uiState.proc_rows,
+      };
+      update(lastState);
+    }
   }
 
   // ------------------------------------------------------------------ events

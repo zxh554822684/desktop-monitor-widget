@@ -70,6 +70,7 @@ class Sampler {
     this._pidNames = new Map();
     this.collectorPid = null;
     this.ownPids = new Set();
+    this.watchFile = opts.watchFile || '';
 
     this._started = false;
     this._stopped = false;
@@ -78,6 +79,7 @@ class Sampler {
   start() {
     if (this._started) return;
     this._started = true;
+    this._syncWatch();
     this._startCollector();
     this._startNvidia();
     // first sample quickly, then settle into a 1 s cadence
@@ -89,10 +91,21 @@ class Sampler {
     if (this._ticker) clearInterval(this._ticker);
     try { if (this._collector) this._collector.kill(); } catch (_) {}
     try { if (this._nvsmi) this._nvsmi.kill(); } catch (_) {}
+    if (this.watchFile) { try { fs.rmSync(this.watchFile, { force: true }); } catch (_) {} }
   }
 
-  setProcMode(mode) { this.procMode = mode; }
+  setProcMode(mode) { this.procMode = mode; this._syncWatch(); }
   setCollapsed(v) { this.collapsed = !!v; }
+
+  // sentinel file tells collector.ps1 to scan per-process GPU memory every tick
+  // (only while the GPU ranking tab is actually open; otherwise every 4 ticks)
+  _syncWatch() {
+    if (!this.watchFile) return;
+    try {
+      if (this.procMode === 'gpu') fs.writeFileSync(this.watchFile, '1');
+      else fs.rmSync(this.watchFile, { force: true });
+    } catch (_) {}
+  }
 
   // ------------------------------------------------------------------ disk
   _diskInfo() {
@@ -109,9 +122,9 @@ class Sampler {
   // -------------------------------------------------------------- collector
   _startCollector() {
     const script = path.join(__dirname, 'collector.ps1');
-    const ps = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script],
+    const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script];
+    if (this.watchFile) args.push('-GpuWatchFile', this.watchFile);
+    const ps = spawn('powershell.exe', args,
       { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
     );
     this._collector = ps;
@@ -173,81 +186,90 @@ class Sampler {
     if (this.collectorPid) this.ownPids.add(this.collectorPid);
     if (this._nvsmi && this._nvsmi.pid) this.ownPids.add(this._nvsmi.pid);
 
-    const procs = Array.isArray(o.procs) ? o.procs : [];
-    const dt = this._prevProcT ? (t - this._prevProcT) / 1000 : 0;
-    const prev = this._prevProcCpu;
-    const names = new Map();
-    const pidName = this._pidNames;
-    const memGroups = new Map(); // name -> [sum, count]
-    const cpuGroups = new Map(); // name -> [sum, count]
-    let total = 0;
-
-    for (const row of procs) {
-      const pid = row[0], name = row[1], ws = row[2], cpu = row[3];
-      if (this.ownPids.has(pid)) continue;
-      total++;
-      names.set(pid, name);
-      pidName.set(pid, name);
-      if (ws > 0) {
-        let g = memGroups.get(name);
-        if (!g) { g = [0, 0]; memGroups.set(name, g); }
-        g[0] += ws; g[1] += 1;
-      }
-      if (prev && dt > 0.05 && dt < 30) {
-        const p = prev.get(pid);
-        if (p !== undefined) {
-          const d = cpu - p;
-          if (d > 0) {
-            const pct = 100 * d / dt / this.ncpu;
-            if (pct >= 0.05) {
-              let g = cpuGroups.get(name);
-              if (!g) { g = [0, 0]; cpuGroups.set(name, g); }
-              g[0] += pct; g[1] += 1;
-            }
-          }
-        }
-      }
-    }
-    this.proc_total = total;
-
-    // keep the previous CPU snapshot (including own pids so they don't skew)
-    const snap = new Map();
-    for (const row of procs) snap.set(row[0], row[3]);
-    if (prev && dt > 0.05 && dt < 30) this.cpu_proc_ready = true;
-    this._prevProcCpu = snap;
-    this._prevProcT = t;
-
     const toRows = (groups, n) => Array.from(groups.entries())
       .map(([nm, v]) => [nm, v[0], v[1]])
       .sort((a, b) => b[1] - a[1])
       .slice(0, n);
-    this.top_mem = toRows(memGroups, 4);
-    this.top_cpu = toRows(cpuGroups, 4);
 
-    // per-process GPU memory: [pid, dedicatedBytes, sharedBytes]
-    const gpuRows = Array.isArray(o.gpu) ? o.gpu : [];
-    const gpuGroups = new Map();
-    let gpuValid = 0;
-    for (const row of gpuRows) {
-      const pid = row[0], ded = row[1], shr = row[2];
-      if (this.ownPids.has(pid)) continue;
-      let name = names.get(pid) || pidName.get(pid);
-      if (!name) continue;
-      // drop stale pid->name entries occasionally
-      const val = ded + shr;
-      if (val <= 0) continue;
-      gpuValid++;
-      let g = gpuGroups.get(name);
-      if (!g) { g = [0, 0]; gpuGroups.set(name, g); }
-      g[0] += val; g[1] += 1;
+    // Process table is only present on every 2nd collector tick (null
+    // otherwise); keep the previous snapshot so the CPU% delta window spans
+    // the 2 s between scans.
+    let names = null;
+    if (Array.isArray(o.procs)) {
+      const procs = o.procs;
+      const dt = this._prevProcT ? (t - this._prevProcT) / 1000 : 0;
+      const prev = this._prevProcCpu;
+      names = new Map();
+      const pidName = this._pidNames;
+      const memGroups = new Map(); // name -> [sum, count]
+      const cpuGroups = new Map(); // name -> [sum, count]
+      let total = 0;
+
+      for (const row of procs) {
+        const pid = row[0], name = row[1], ws = row[2], cpu = row[3];
+        if (this.ownPids.has(pid)) continue;
+        total++;
+        names.set(pid, name);
+        pidName.set(pid, name);
+        if (ws > 0) {
+          let g = memGroups.get(name);
+          if (!g) { g = [0, 0]; memGroups.set(name, g); }
+          g[0] += ws; g[1] += 1;
+        }
+        if (prev && dt > 0.05 && dt < 30) {
+          const p = prev.get(pid);
+          if (p !== undefined) {
+            const d = cpu - p;
+            if (d > 0) {
+              const pct = 100 * d / dt / this.ncpu;
+              if (pct >= 0.05) {
+                let g = cpuGroups.get(name);
+                if (!g) { g = [0, 0]; cpuGroups.set(name, g); }
+                g[0] += pct; g[1] += 1;
+              }
+            }
+          }
+        }
+      }
+      this.proc_total = total;
+
+      // keep the previous CPU snapshot (including own pids so they don't skew)
+      const snap = new Map();
+      for (const row of procs) snap.set(row[0], row[3]);
+      if (prev && dt > 0.05 && dt < 30) this.cpu_proc_ready = true;
+      this._prevProcCpu = snap;
+      this._prevProcT = t;
+
+      this.top_mem = toRows(memGroups, 4);
+      this.top_cpu = toRows(cpuGroups, 4);
     }
-    if (gpuRows.length) {
-      this.top_gpu = toRows(gpuGroups, 4);
-      this.gpu_proc_ok = gpuValid > 0;
-      this.gpu_proc_ready = true;
+
+    // per-process GPU memory: [pid, dedicatedBytes, sharedBytes]; null on
+    // ticks where the collector skipped the expensive WMI scan
+    if (Array.isArray(o.gpu)) {
+      const gpuRows = o.gpu;
+      const gpuGroups = new Map();
+      let gpuValid = 0;
+      for (const row of gpuRows) {
+        const pid = row[0], ded = row[1], shr = row[2];
+        if (this.ownPids.has(pid)) continue;
+        let name = (names && names.get(pid)) || this._pidNames.get(pid);
+        if (!name) continue;
+        const val = ded + shr;
+        if (val <= 0) continue;
+        gpuValid++;
+        let g = gpuGroups.get(name);
+        if (!g) { g = [0, 0]; gpuGroups.set(name, g); }
+        g[0] += val; g[1] += 1;
+      }
+      if (gpuRows.length) {
+        this.top_gpu = toRows(gpuGroups, 4);
+        this.gpu_proc_ok = gpuValid > 0;
+        this.gpu_proc_ready = true;
+      }
     }
     // prune pidNames that are no longer alive occasionally
-    if (this._pidNames.size > 2000) this._pidNames = new Map(names);
+    if (this._pidNames.size > 2000) this._pidNames = new Map(names || this._pidNames);
   }
 
   // ------------------------------------------------------------- nvidia-smi

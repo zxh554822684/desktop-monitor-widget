@@ -68,18 +68,14 @@ html, body {
   font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
 }
 
-/* live indicator */
+/* live indicator (driven from renderer.js once per tick; no CSS animation so
+   the transparent 4K window is not repainted at 60 fps) */
 .dot-outer {
   fill: rgb(52, 211, 153);
   opacity: 0.15;
-  animation: dotPulse 1.4s ease-in-out infinite alternate;
 }
 .dot-inner {
   fill: rgba(52, 211, 153, 0.98);
-}
-@keyframes dotPulse {
-  0% { r: 6px; opacity: 0.13; }
-  100% { r: 7px; opacity: 0.21; }
 }
 
 /* interactive */

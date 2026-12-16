@@ -133,10 +133,11 @@ function createWindow() {
     show: false,
     title: '桌面监控挂件',
     webPreferences: {
+      // Renderer does no polling of its own: state is pushed over IPC once a
+      // second and the scene only repaints when that data actually changes.
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      backgroundThrottling: false,
       spellcheck: false,
     },
   });
@@ -306,8 +307,11 @@ const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.commandLine.appendSwitch('disable-renderer-backgrounding');
-  app.commandLine.appendSwitch('disable-background-timer-throttling');
+  // Software rendering + in-process GPU keeps the widget to 3 processes and
+  // avoids a dedicated GPU process (~110 MB private). All updates are 1 Hz
+  // SVG diffs, so hardware acceleration buys nothing here.
+  app.disableHardwareAcceleration();
+  app.commandLine.appendSwitch('in-process-gpu');
 
   app.whenReady().then(() => {
     cfg = loadConfig();
@@ -320,6 +324,7 @@ if (!gotLock) {
     sampler = new Sampler({
       procMode,
       collapsed,
+      watchFile: path.join(CONFIG_DIR, '.gpu-watch'),
       getExcludePids: () => app.getAppMetrics().map(m => m.pid),
       onState: (state) => {
         // GPU process ranking unavailable on this machine -> fall back to memory
