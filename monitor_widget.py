@@ -79,6 +79,9 @@ VIRT_NET_PREFIXES = (
     "tailscale", "FlClash", "cni", "flannel", "kube", "dummy", "sit", "ip6tnl",
 )
 
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+
 
 def rgba(c, a):
     return (c[0], c[1], c[2], a)
@@ -132,6 +135,32 @@ def _fmt_disk(v):
     if v >= 1024 ** 3:
         return "%.0f GB" % (v / 1024.0 ** 3)
     return "%.0f MB" % (v / 1024.0 ** 2)
+
+
+def _fmt_proc_mem(v):
+    """Compact memory figure for the process list (bytes)."""
+    if v >= 1024 ** 3:
+        return "%.2f GB" % (v / 1024.0 ** 3)
+    if v >= 1024 ** 2:
+        return "%.0f MB" % (v / 1024.0 ** 2)
+    return "%.0f KB" % (v / 1024.0)
+
+
+def _proc_colors(mode):
+    if mode == "gpu":
+        return AMBER, ORANGE
+    if mode == "cpu":
+        return CYAN, BLUE
+    return VIOLET, INDIGO
+
+
+def _fit_text(cr, text, size, weight, max_w):
+    if _text_w(cr, text, size, weight) <= max_w:
+        return text
+    t = text
+    while len(t) > 1 and _text_w(cr, t + "…", size, weight) > max_w:
+        t = t[:-1]
+    return t + "…"
 
 
 def _core_color(v):
@@ -194,6 +223,26 @@ class Sampler:
         self.threads = 0
         self.net_down = self.net_up = 0.0
         self.iface = "--"
+
+        # disk I/O + iowait
+        self.disk_dev = self._pick_disk()
+        self.disk_read_bps = 0.0
+        self.disk_write_bps = 0.0
+        self.iowait_pct = 0.0
+        self._prev_disk = self._disk_sectors()
+        self._last_io_t = time.monotonic()
+
+        # process list: top consumers grouped by process name
+        self.proc_total = 0
+        self.top_mem = []      # [(name, bytes, count), ...] descending
+        self.top_cpu = []      # [(name, pct, count), ...] descending
+        self.top_gpu = []      # [(name, bytes, count), ...] descending
+        self.gpu_proc_ok = False
+        self.cpu_proc_ready = False
+        self.gpu_scan_interval = 5   # ticks between DRM fdinfo walks
+        self._gpu_tick = 0
+        self._prev_proc_cpu = {}
+        self._last_proc_t = time.monotonic()
 
     # -- discovery ---------------------------------------------------------- #
     def _resolve_paths(self):
@@ -291,13 +340,188 @@ class Sampler:
             return max(nb, key=lambda k: nb[k][0] + nb[k][1])
         return "--"
 
+    # -- disk I/O ----------------------------------------------------------- #
+    @staticmethod
+    def _pick_disk():
+        best = None
+        try:
+            with open("/proc/diskstats") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) < 10:
+                        continue
+                    name = parts[2]
+                    if name.startswith(("loop", "ram", "sr", "fd", "dm-", "md", "zram")):
+                        continue
+                    if not name.startswith(("nvme", "sd", "vd", "mmcblk", "xvd", "hd")):
+                        continue
+                    if name.startswith("nvme"):
+                        if "p" in name[:-1]:
+                            continue
+                    elif name.startswith("mmcblk"):
+                        if "p" in name:
+                            continue
+                    elif name[-1].isdigit():
+                        continue
+                    total = int(parts[5]) + int(parts[9])
+                    if best is None or total > best[1]:
+                        best = (name, total)
+        except Exception:
+            pass
+        return best[0] if best else None
+
+    def _disk_sectors(self):
+        if not self.disk_dev:
+            return None
+        try:
+            with open("/proc/diskstats") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 10 and parts[2] == self.disk_dev:
+                        return (int(parts[5]), int(parts[9]))
+        except Exception:
+            pass
+        return None
+
+    # -- processes ---------------------------------------------------------- #
+    @staticmethod
+    def _drm_bytes(v):
+        """Parse DRM fdinfo memory values such as '2048 KiB' / '2 MiB'."""
+        sp = v.split()
+        if not sp:
+            return 0
+        try:
+            num = float(sp[0])
+        except Exception:
+            return 0
+        unit = sp[1].lower() if len(sp) > 1 else "b"
+        mult = {"b": 1, "kib": 1024, "mib": 1024 ** 2, "gib": 1024 ** 3}.get(unit)
+        return int(num * mult) if mult else 0
+
+    @staticmethod
+    def _group(data, names, n=4):
+        grp = {}
+        for p, v in data.items():
+            nm = names.get(p, "?") or "?"
+            g = grp.get(nm)
+            if g is None:
+                grp[nm] = [v, 1]
+            else:
+                g[0] += v
+                g[1] += 1
+        rows = sorted(grp.items(), key=lambda kv: -kv[1][0])[:n]
+        return [(nm, v, c) for nm, (v, c) in rows]
+
+    def _scan_procs(self):
+        nowt = time.monotonic()
+        dt = max(0.05, nowt - self._last_proc_t)
+        self._last_proc_t = nowt
+        try:
+            pids = [p for p in os.listdir("/proc") if p[:1].isdigit()]
+        except Exception:
+            pids = []
+        self.proc_total = len(pids)
+        names = {}
+        rss = {}
+        ticks = {}
+        for p in pids:
+            try:
+                with open("/proc/%s/stat" % p, "rb") as f:
+                    data = f.read().decode("utf-8", "replace")
+                lp = data.find("(")
+                rp = data.rfind(")")
+                if lp < 0 or rp < 0:
+                    continue
+                comm = data[lp + 1:rp].strip()
+                rest = data[rp + 2:].split()
+                if len(rest) < 13:
+                    continue
+                names[p] = comm
+                ticks[p] = int(rest[11]) + int(rest[12])
+            except Exception:
+                continue
+            try:
+                with open("/proc/%s/statm" % p, "rb") as f:
+                    fld = f.read().split()
+                r = int(fld[1]) * PAGE_SIZE
+                if r:
+                    rss[p] = r
+            except Exception:
+                pass
+
+        # per-process CPU% (normalised to the whole machine, like the hero %)
+        cpu = {}
+        self.cpu_proc_ready = bool(self._prev_proc_cpu)
+        if self._prev_proc_cpu:
+            ncpu = self.ncpu or 1
+            for p, t in ticks.items():
+                pt = self._prev_proc_cpu.get(p)
+                if pt is None:
+                    continue
+                d = t - pt
+                if d > 0:
+                    pct = 100.0 * d / CLK_TCK / dt / ncpu
+                    if pct >= 0.05:
+                        cpu[p] = pct
+        self._prev_proc_cpu = ticks
+
+        # per-process GPU memory from DRM fdinfo (amdgpu exposes
+        # drm-memory-vram / drm-memory-gtt per client; on unified-memory APUs
+        # both carve-outs live in system RAM, so add them together).
+        # Walking every process's fds is the costly part, so it is throttled.
+        self._gpu_tick += 1
+        if self._gpu_tick == 1 or self._gpu_tick % max(1, self.gpu_scan_interval) == 0:
+            gpu = {}
+            gpu_ok = False
+            for p in names:
+                try:
+                    fds = os.listdir("/proc/%s/fd" % p)
+                except Exception:
+                    continue
+                clients = {}
+                for fd in fds:
+                    try:
+                        tgt = os.readlink("/proc/%s/fd/%s" % (p, fd))
+                    except Exception:
+                        continue
+                    if "/dev/dri/" not in tgt:
+                        continue
+                    try:
+                        with open("/proc/%s/fdinfo/%s" % (p, fd)) as f:
+                            txt = f.read()
+                    except Exception:
+                        continue
+                    info = {}
+                    for line in txt.splitlines():
+                        k, sep, v = line.partition(":")
+                        k = k.strip()
+                        if sep and k.startswith("drm-"):
+                            info[k] = v.strip()
+                    if "drm-driver" not in info:
+                        continue
+                    gpu_ok = True
+                    cid = info.get("drm-client-id", fd)
+                    vram = self._drm_bytes(info.get("drm-memory-vram", info.get("drm-total-vram", "0")))
+                    gtt = self._drm_bytes(info.get("drm-memory-gtt", info.get("drm-total-gtt", "0")))
+                    # a process may keep several fds of the same DRM client;
+                    # count each client once (take the largest fd entry)
+                    cur = clients.get(cid, (0, 0))
+                    clients[cid] = (max(cur[0], vram), max(cur[1], gtt))
+                if clients:
+                    gpu[p] = sum(v[0] + v[1] for v in clients.values())
+            self.gpu_proc_ok = gpu_ok
+            self.top_gpu = self._group(gpu, names)
+
+        self.top_mem = self._group(rss, names)
+        self.top_cpu = self._group(cpu, names)
+
     # -- sampling ----------------------------------------------------------- #
     def update(self):
         self._tick += 1
 
         # CPU
         cur = self._cpu_ticks()
-        total_d = idle_d = 0
+        total_d = idle_d = iow_d = 0
         cores = []
         for c, p in zip(cur, self.cpu_ticks):
             d = [max(0, a - b) for a, b in zip(c, p)]
@@ -305,9 +529,11 @@ class Sampler:
             idl = d[3] + d[4]
             total_d += tot
             idle_d += idl
+            iow_d += d[4]
             cores.append(100.0 * (tot - idl) / tot if tot > 0 else 0.0)
         self.cpu_ticks = cur
         self.cpu_pct = 100.0 * (total_d - idle_d) / total_d if total_d > 0 else 0.0
+        self.iowait_pct = 100.0 * iow_d / total_d if total_d > 0 else 0.0
         if len(cores) == self.ncpu:
             self.cores = cores
         self.hist_cpu.append(self.cpu_pct)
@@ -414,6 +640,19 @@ class Sampler:
         self.hist_up.append(self.net_up)
         self.iface = self._primary_iface(nb)
 
+        # disk I/O throughput
+        now2 = time.monotonic()
+        cur_disk = self._disk_sectors()
+        if cur_disk and self._prev_disk:
+            dt2 = max(0.05, now2 - self._last_io_t)
+            self.disk_read_bps = max(0, cur_disk[0] - self._prev_disk[0]) * 512.0 / dt2
+            self.disk_write_bps = max(0, cur_disk[1] - self._prev_disk[1]) * 512.0 / dt2
+        self._prev_disk = cur_disk
+        self._last_io_t = now2
+
+        # process table
+        self._scan_procs()
+
 
 # --------------------------------------------------------------------------- #
 #  Config helpers
@@ -494,7 +733,7 @@ def _text_w(cr, s, size, weight=400, family=None):
 class MonitorWidget(Gtk.Window):
     M = 13           # transparent margin around the card (holds the shadow)
     CW = 340         # card width
-    CH_FULL = 592    # expanded card height
+    CH_FULL = 760    # expanded card height
     CH_MINI = 56     # collapsed pill height
     PAD = 18
     IW = 304         # inner width = CW - 2 * PAD
@@ -520,9 +759,23 @@ class MonitorWidget(Gtk.Window):
         if self.mode not in ("top", "desktop"):
             self.mode = "top"
         self.collapsed = bool(cfg.get("collapsed", False))
-        self.card_h = self.CH_MINI if self.collapsed else self.CH_FULL
+        pm = cfg.get("proc_mode", "mem")
+        self.proc_mode = pm if pm in ("mem", "gpu", "cpu") else "mem"
+        self.chip_rects = {}
+        # shrink the process list on short screens so the card still fits
+        wa_h = 1080
+        try:
+            disp = Gdk.Display.get_default()
+            mon = disp.get_primary_monitor() or disp.get_monitor(0)
+            wa_h = mon.get_workarea().height
+        except Exception:
+            pass
+        self.proc_rows = 4 if wa_h >= 880 else (3 if wa_h >= 810 else 2)
+        self.ch_full = 640 + self.proc_rows * 27 + 12
+        self.card_h = self.CH_MINI if self.collapsed else self.ch_full
 
         self.sampler = Sampler()
+        self.sampler.gpu_scan_interval = 1 if self.proc_mode == "gpu" else 5
         self.net_scale = 64.0 * 1024.0
         self.hover_btn = None
         self.pressed_btn = None
@@ -637,7 +890,13 @@ class MonitorWidget(Gtk.Window):
 
     def save_state(self):
         self.cfg.update(
-            {"x": int(self.win_x), "y": int(self.win_y), "mode": self.mode, "collapsed": self.collapsed}
+            {
+                "x": int(self.win_x),
+                "y": int(self.win_y),
+                "mode": self.mode,
+                "collapsed": self.collapsed,
+                "proc_mode": self.proc_mode,
+            }
         )
         save_config(self.cfg)
 
@@ -649,7 +908,7 @@ class MonitorWidget(Gtk.Window):
 
     def toggle_collapse(self):
         self.collapsed = not self.collapsed
-        self.card_h = self.CH_MINI if self.collapsed else self.CH_FULL
+        self.card_h = self.CH_MINI if self.collapsed else self.ch_full
         self.resize(self.M * 2 + self.CW, self.M * 2 + self.card_h)
         self.save_state()
         self.queue_draw()
@@ -703,6 +962,9 @@ class MonitorWidget(Gtk.Window):
 
     def _hit_button(self, x, y):
         for name, (bx, by, bw, bh) in self.buttons.items():
+            if bx <= x <= bx + bw and by <= y <= by + bh:
+                return name
+        for name, (bx, by, bw, bh) in self.chip_rects.items():
             if bx <= x <= bx + bw and by <= y <= by + bh:
                 return name
         return None
@@ -794,6 +1056,17 @@ class MonitorWidget(Gtk.Window):
             self.toggle_collapse()
         elif name == "pin":
             self.toggle_mode()
+        elif name.startswith("chip:"):
+            mode = name[5:]
+            if mode in ("mem", "gpu", "cpu") and mode != self.proc_mode:
+                if mode == "gpu" and not self.sampler.gpu_proc_ok:
+                    return
+                self.proc_mode = mode
+                self.sampler.gpu_scan_interval = 1 if mode == "gpu" else 5
+                self.save_state()
+                self.queue_draw()
+                if mode == "gpu":
+                    self.tick()
 
     # -- context menu ------------------------------------------------------- #
     def show_menu(self, event):
@@ -895,6 +1168,7 @@ class MonitorWidget(Gtk.Window):
         self.buttons = {}
         for name, (x, y, w, h) in self._btn_rects().items():
             self.buttons[name] = (x + M, y + M, w, h)
+        self.chip_rects = {}
 
         if self.collapsed:
             self._draw_mini(cr)
@@ -1111,7 +1385,7 @@ class MonitorWidget(Gtk.Window):
         cr.set_source_rgba(1, 1, 1, 0.09)
         cr.stroke()
 
-    def _bar(self, cr, x, y, w, h, pct, c1, c2):
+    def _bar(self, cr, x, y, w, h, pct, c1, c2, alpha=1.0):
         _rrect(cr, x, y, w, h, h / 2.0)
         cr.set_source_rgba(1, 1, 1, 0.075)
         cr.fill()
@@ -1120,8 +1394,8 @@ class MonitorWidget(Gtk.Window):
             return
         fw = max(h, w * pct / 100.0)
         g = cairo.LinearGradient(x, 0, x + w, 0)
-        g.add_color_stop_rgb(0, *c1)
-        g.add_color_stop_rgb(1, *c2)
+        g.add_color_stop_rgba(0, c1[0], c1[1], c1[2], alpha)
+        g.add_color_stop_rgba(1, c2[0], c2[1], c2[2], alpha)
         _rrect(cr, x, y, fw, h, h / 2.0)
         cr.set_source(g)
         cr.fill()
@@ -1328,6 +1602,109 @@ class MonitorWidget(Gtk.Window):
             g_pct, g_c1, g_c2,
             rgba(g_c1, 0.98) if g_pct >= 75 else rgba(TEXT, 0.97),
         )
+
+        # ---------- disk I/O + process top list ----------
+        self._draw_proc_section(cr)
+
+    def _draw_proc_section(self, cr):
+        s = self.sampler
+        PAD, IW, CW, M = self.PAD, self.IW, self.CW, self.M
+        RX = CW - PAD
+
+        # disk throughput line
+        _text(cr, "磁盘 I/O", PAD, 593, 10.0, rgba(TEXT3, 0.46), 500)
+        x = PAD + 47
+        w = _text(cr, "读 " + _fmt_speed(s.disk_read_bps), x, 593, 10.5, rgba(TEAL, 0.90), 600)
+        x += w + 9
+        _text(cr, "写 " + _fmt_speed(s.disk_write_bps), x, 593, 10.5, rgba(ORANGE, 0.90), 600)
+        _text(cr, "I/O 等待 %.0f%%" % s.iowait_pct, RX, 593, 10.0, rgba(TEXT3, 0.42), 400, "r")
+
+        # divider
+        cr.rectangle(PAD, 605, IW, 1)
+        cr.set_source_rgba(1, 1, 1, 0.06)
+        cr.fill()
+
+        # section title
+        _text(cr, "进程 TOP", PAD, 628, 13.0, rgba(TEXT, 0.95), 600)
+        tw_title = _text_w(cr, "进程 TOP", 13.0, 600)
+        if s.proc_total:
+            _text(cr, "共 %d 个" % s.proc_total, PAD + tw_title + 8, 629, 10.0, rgba(TEXT3, 0.42), 400)
+
+        # metric chips
+        modes = [("mem", "内存"), ("gpu", "显卡"), ("cpu", "CPU")]
+        avail = [(m, lbl) for m, lbl in modes if m != "gpu" or s.gpu_proc_ok]
+        cur = self.proc_mode
+        if cur == "gpu" and not s.gpu_proc_ok:
+            cur = "mem"
+        if cur not in [m for m, _ in avail]:
+            cur = "mem"
+        fsize, padx, gap, chip_h, chip_top = 10.0, 8.5, 5.0, 19.0, 613.0
+        widths = [_text_w(cr, lbl, fsize, 500) + padx * 2 for _, lbl in avail]
+        total = sum(widths) + gap * (len(avail) - 1)
+        cx = RX - total
+        for (m, lbl), wd in zip(avail, widths):
+            active = (m == cur)
+            hovered = (self.hover_btn == "chip:" + m)
+            _rrect(cr, cx, chip_top, wd, chip_h, 9.5)
+            if active:
+                c1, c2 = _proc_colors(m)
+                g = cairo.LinearGradient(cx, 0, cx + wd, 0)
+                g.add_color_stop_rgba(0, c1[0], c1[1], c1[2], 0.94)
+                g.add_color_stop_rgba(1, c2[0], c2[1], c2[2], 0.94)
+                cr.set_source(g)
+                cr.fill()
+            else:
+                cr.set_source_rgba(1, 1, 1, 0.11 if hovered else 0.065)
+                cr.fill_preserve()
+                cr.set_line_width(1.0)
+                cr.set_source_rgba(1, 1, 1, 0.06)
+                cr.stroke()
+            if active:
+                _text(cr, lbl, cx + wd / 2.0, chip_top + 13.5, fsize, (0.055, 0.062, 0.095, 0.97), 700, "c")
+            else:
+                _text(cr, lbl, cx + wd / 2.0, chip_top + 13.5, fsize, rgba(TEXT2, 0.74 if hovered else 0.56), 500, "c")
+            self.chip_rects["chip:" + m] = (cx + M, chip_top + M, wd, chip_h)
+            cx += wd + gap
+
+        # process rows
+        if cur == "gpu":
+            rows, unit, (c1, c2) = s.top_gpu, "mem", _proc_colors("gpu")
+        elif cur == "cpu":
+            rows, unit, (c1, c2) = s.top_cpu, "pct", _proc_colors("cpu")
+        else:
+            rows, unit, (c1, c2) = s.top_mem, "mem", _proc_colors("mem")
+
+        rows = rows[: self.proc_rows]
+        top, rowh = 640.0, 27.0
+        if not rows:
+            if cur == "cpu":
+                msg = "正在采样 CPU 占用…" if not s.cpu_proc_ready else "CPU 几乎空闲"
+            elif cur == "gpu":
+                msg = "暂无进程占用显卡内存"
+            else:
+                msg = "无法读取进程列表"
+            _text(cr, msg, PAD, top + 17, 10.5, rgba(TEXT3, 0.45), 400)
+            return
+
+        vmax = max(v for _, v, _ in rows) or 1.0
+        for i, (nm, v, cnt) in enumerate(rows):
+            yi = top + i * rowh
+            base = yi + 15.5
+            if unit == "pct":
+                val = ("%.1f%%" % v) if v < 10 else ("%.0f%%" % v)
+            else:
+                val = _fmt_proc_mem(v)
+            vw = _text_w(cr, val, 11.5, 600)
+            suffix = (" ×%d" % cnt) if cnt > 1 else ""
+            sw = _text_w(cr, suffix, 9.5, 400) if suffix else 0.0
+            name_max = IW - vw - 12 - sw
+            name_s = _fit_text(cr, nm, 11.5, 500, max(20.0, name_max))
+            nw = _text(cr, name_s, PAD, base, 11.5, rgba(TEXT, 0.93 if i == 0 else 0.84), 600 if i == 0 else 500)
+            if suffix:
+                _text(cr, suffix, PAD + nw + 1, base, 9.5, rgba(TEXT3, 0.42), 400)
+            _text(cr, val, RX, base, 11.5, rgba(c1, 0.96) if i == 0 else rgba(TEXT, 0.86), 600, "r")
+            pct = 100.0 * v / vmax
+            self._bar(cr, PAD, yi + 20.0, IW, 3.5, pct, c1, c2, alpha=0.92 if i == 0 else 0.58)
 
     def _draw_tile(self, cr, x, y, w, h, title, right_top, big, right_main, pct, c1, c2, big_color):
         _rrect(cr, x, y, w, h, 12)
