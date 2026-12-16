@@ -100,12 +100,12 @@ npm start
 
 | 部分 | 私有内存 | CPU（占单核） |
 | --- | --- | --- |
-| Electron（3 个进程：Browser / Utility / Tab） | 约 106 MB | ≈ 0.02%（基本为 0） |
-| `collector.ps1`（Windows PowerShell 5.1） | 约 87 MB | 约 3–4% |
+| Electron（3 个进程：Browser / Utility / Tab） | 约 100 MB | 0–1.7%（1 Hz 软件合成，随截图/交互波动） |
+| `collector.ps1`（Windows PowerShell 5.1） | 约 85–125 MB | 约 2.8–3.5% |
 | `nvidia-smi --loop=1` | 约 22 MB | ≈ 0 |
-| **合计** | **约 215 MB** | **约 0.15–0.2%（整机 24 线程口径）** |
+| **合计** | **约 210–250 MB** | **约 4–5%（占单核）= 整机 24 线程的 0.17–0.2%** |
 
-刷新节奏：CPU / 内存 / 网络 / 磁盘 1 秒；进程 TOP 2 秒；每进程 GPU 内存 4 秒（切到「显卡」排行标签时自动恢复 1 秒）。工作集随系统内存压力浮动（常见 300–450 MB，大部分为可回收的共享页）。初版曾因常驻呼吸灯动画让 GPU 进程持续以 ~22% 单核合成透明窗口（整机约 1.4%），现已修复。
+刷新节奏：CPU / 内存 / 网络 / 磁盘 1 秒；进程 TOP 2 秒；每进程 GPU 内存 4 秒（切到「显卡」排行标签时自动恢复 1 秒）。工作集随系统内存压力浮动（常见 350–450 MB，大部分为可回收的共享页）。初版曾因常驻呼吸灯动画让 GPU 进程持续以 ~22% 单核合成透明窗口（整个挂件约 33% 单核 / 整机 1.4%），现已修复。
 
 ### 配置与文件位置（Windows）
 
@@ -235,7 +235,7 @@ cd desktop-monitor-widget
 A frameless, semi-transparent desktop system monitor widget that sits in the top-right corner of your desktop showing live CPU, memory, network, disk, GPU and the **top processes by memory / GPU memory / CPU**. Two implementations live in this repo with the same look and interactions:
 
 - **Linux (original)**: single-file Python, GTK3 + Cairo, reads `/proc` and `/sys` directly, zero third-party packages. Run `./run.sh`; install autostart + app entry with `./install.sh` (`--remove` to uninstall). Requires `python3`, `python3-gi`, `python3-gi-cairo`, `gir1.2-gtk-3.0`, `fonts-noto-cjk` and a compositing X11 desktop.
-- **Windows (new)**: Electron + SVG replica. Requires Windows 10/11 and Node.js 18+. Run `npm install` then `npm start` (or double-click `run.bat`). GPU data comes from `nvidia-smi` (optional, shipped with NVIDIA drivers); per-process GPU memory comes from the Windows GPU Process Memory performance counters; everything else is sampled by Node + a long-running PowerShell collector (`collector.ps1`), no admin rights needed. Tuned to stay idle-friendly: ~215 MB private memory total, ~0.15–0.2% of a 24-thread CPU (1 Hz core metrics, process table every 2 s, per-process GPU memory every 4 s — back to 1 s while the GPU ranking tab is open; software rendering + in-process GPU so no dedicated GPU process, and no always-on animations).
+- **Windows (new)**: Electron + SVG replica. Requires Windows 10/11 and Node.js 18+. Run `npm install` then `npm start` (or double-click `run.bat`). GPU data comes from `nvidia-smi` (optional, shipped with NVIDIA drivers); per-process GPU memory comes from the Windows GPU Process Memory performance counters; everything else is sampled by Node + a long-running PowerShell collector (`collector.ps1`), no admin rights needed. Tuned to stay idle-friendly: ~210–250 MB private memory in total, ~0.17–0.2% of a 24-thread CPU (1 Hz core metrics, process table every 2 s, per-process GPU memory every 4 s — back to 1 s while the GPU ranking tab is open; software rendering + in-process GPU so no dedicated GPU process, and no always-on animations).
 
 **Windows differences from Linux**: CPU temperature is not shown (Windows does not expose it without a kernel driver / admin rights; GPU temperature is still shown); the CPU frequency tile is replaced by core/thread counts (`核心`); `负载` becomes `队列` (Processor Queue Length); `Swap` becomes `提交` (Committed / Commit Limit); `I/O 等待` becomes `磁盘忙碌` (% Disk Time). Config is stored at `%APPDATA%\desktop-monitor-widget\config.json`; autostart uses the `HKCU\...\Run` registry key.
 
