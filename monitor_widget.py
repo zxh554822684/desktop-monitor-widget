@@ -76,7 +76,8 @@ RED_D = (0.937, 0.267, 0.267)     # EF4444
 
 VIRT_NET_PREFIXES = (
     "lo", "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "zt",
-    "tailscale", "FlClash", "cni", "flannel", "kube", "dummy", "sit", "ip6tnl",
+    "tailscale", "FlClash", "Mihomo", "mihomo", "cni", "flannel", "kube",
+    "dummy", "sit", "ip6tnl",
 )
 
 PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
@@ -194,12 +195,14 @@ class Sampler:
         self.ncpu = len(self.cpu_ticks) or 1
         self.freq_paths = sorted(glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq"))
         self._resolve_paths()
+        self.nvml = NvmlGpu() if self.p_gpu_busy is None else None
         self.net_prev = self._net_bytes()
         self._last_net_time = time.monotonic()
         self.hist_cpu = deque([0.0] * 60, maxlen=60)
         self.hist_down = deque([0.0] * 60, maxlen=60)
         self.hist_up = deque([0.0] * 60, maxlen=60)
         self.cores = [0.0] * self.ncpu
+        self._tick = 0
         self.cpu_pct = 0.0
         self.freq_ghz = None
         self.cpu_temp = None
@@ -218,6 +221,9 @@ class Sampler:
         self.swap_total = self.swap_used = 0.0
         self.disk_total = self.disk_free = 0.0
         self.disk_pct = 0.0
+        self.disk2_mount = self._pick_data_mount()
+        self.disk2_total = self.disk2_free = 0.0
+        self.disk2_pct = 0.0
         self.load1 = 0.0
         self.threads = 0
         self.net_down = self.net_up = 0.0
@@ -238,10 +244,8 @@ class Sampler:
         self.top_gpu = []      # [(name, bytes, count), ...] descending
         self.gpu_proc_ok = False
         self.cpu_proc_ready = False
-        self._gpu_fds = {}
-        self._next_gpu_scan = 0.0
-        self._next_mem_scan = 0.0
-        self._proc_mode = None
+        self.gpu_scan_interval = 5   # ticks between DRM fdinfo walks
+        self._gpu_tick = 0
         self._prev_proc_cpu = {}
         self._last_proc_t = time.monotonic()
 
@@ -255,6 +259,12 @@ class Sampler:
         for d in glob.glob("/sys/class/hwmon/hwmon*"):
             name = _read_text(os.path.join(d, "name"))
             if name in ("k10temp", "coretemp", "zenpower"):
+                p = os.path.join(d, "temp1_input")
+                if os.path.exists(p):
+                    self.p_cpu_temp = p
+            elif name == "acpitz" and self.p_cpu_temp is None:
+                # ARM64 (e.g. Grace) has no k10temp/coretemp; ACPI thermal
+                # zone is the only CPU/SoC temperature source.
                 p = os.path.join(d, "temp1_input")
                 if os.path.exists(p):
                     self.p_cpu_temp = p
@@ -384,6 +394,38 @@ class Sampler:
             pass
         return None
 
+    @staticmethod
+    def _pick_data_mount():
+        """Largest physical mount other than / (e.g. a separate /data volume)."""
+        best = None
+        seen = set()
+        try:
+            with open("/proc/mounts") as f:
+                for line in f:
+                    fld = line.split()
+                    if len(fld) < 3:
+                        continue
+                    dev, mp, fs = fld[0], fld[1], fld[2]
+                    mp = mp.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+                    if not dev.startswith("/dev/") or dev.startswith("/dev/loop"):
+                        continue
+                    if fs not in ("ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs",
+                                  "vfat", "exfat", "ntfs", "ntfs3"):
+                        continue
+                    if mp == "/" or dev in seen:
+                        continue
+                    seen.add(dev)
+                    try:
+                        sv = os.statvfs(mp)
+                        total = sv.f_blocks * sv.f_frsize
+                    except Exception:
+                        continue
+                    if total > 0 and (best is None or total > best[1]):
+                        best = (mp, total)
+        except Exception:
+            pass
+        return best[0] if best else None
+
     # -- processes ---------------------------------------------------------- #
     @staticmethod
     def _drm_bytes(v):
@@ -413,118 +455,143 @@ class Sampler:
         rows = sorted(grp.items(), key=lambda kv: -kv[1][0])[:n]
         return [(nm, v, c) for nm, (v, c) in rows]
 
-    @staticmethod
-    def _drm_fds(pid):
-        path = "/proc/%s/fd" % pid
+    def _scan_procs(self):
+        nowt = time.monotonic()
+        dt = max(0.05, nowt - self._last_proc_t)
+        self._last_proc_t = nowt
         try:
-            for fd in os.listdir(path):
-                try:
-                    if os.readlink(path + "/" + fd).startswith("/dev/dri/"):
-                        yield fd
-                except OSError:
-                    continue
-        except OSError:
-            return
-
-    def _scan_gpu(self, pids, discover):
-        # Re-read live values every second. Cache only descriptor numbers,
-        # never open files or memory totals. Closed/reused fds can disappear.
-        gpu, names, found = {}, {}, {}
-        for pid in pids:
-            fds = self._drm_fds(pid) if discover else self._gpu_fds.get(pid, ())
-            clients = {}
-            for fd in fds:
-                try:
-                    with open("/proc/%s/fdinfo/%s" % (pid, fd)) as f:
-                        info = {}
-                        for line in f:
-                            if line.startswith("drm-"):
-                                key, _, value = line.partition(":")
-                                info[key.strip()] = value.strip()
-                except (OSError, UnicodeError):
-                    continue
-                if "drm-driver" not in info:
-                    continue
-                found.setdefault(pid, []).append(fd)
-                cid = info.get("drm-client-id", fd)
-                vram = self._drm_bytes(info.get("drm-memory-vram", info.get("drm-total-vram", "0")))
-                gtt = self._drm_bytes(info.get("drm-memory-gtt", info.get("drm-total-gtt", "0")))
-                # Multiple descriptors can refer to the same client.
-                old = clients.get(cid, (0, 0))
-                clients[cid] = max(old[0], vram), max(old[1], gtt)
-            if clients:
-                names[pid] = _read_text("/proc/%s/comm" % pid, "?")
-                gpu[pid] = sum(v + g for v, g in clients.values())
-        self._gpu_fds = found
-        self.gpu_proc_ok = bool(found)
-        self.top_gpu = self._group(gpu, names)
-
-    def update_processes(self, mode):
-        """Sample the visible ranking. None means the widget is collapsed."""
-        now = time.monotonic()
-        changed = mode != self._proc_mode
-        self._proc_mode = mode
-        if changed:
-            self._prev_proc_cpu.clear()
-            self.cpu_proc_ready = False
-            self.top_cpu = []
-        if mode is None or (mode == "mem" and not changed and now < self._next_mem_scan):
-            return
-        try:
-            pids = [p for p in os.listdir("/proc") if p.isdigit()]
-        except OSError:
-            return
+            pids = [p for p in os.listdir("/proc") if p[:1].isdigit()]
+        except Exception:
+            pids = []
         self.proc_total = len(pids)
-
-        # Probe for the GPU tab at startup, retry on unsupported systems.
-        # Only rediscover clients frequently while the GPU tab is visible.
-        if mode == "gpu" or (not self.gpu_proc_ok and now >= self._next_gpu_scan):
-            discover = changed or now >= self._next_gpu_scan
-            self._scan_gpu(pids, discover)
-            if discover:
-                self._next_gpu_scan = now + (5 if mode == "gpu" else 60)
-            if mode == "gpu" and self.gpu_proc_ok:
-                return
-
-        cpu = mode == "cpu"
-        dt = max(0.05, now - self._last_proc_t)
-        self._last_proc_t = now
-        names, values, ticks = {}, {}, {}
-        for pid in pids:
+        names = {}
+        rss = {}
+        ticks = {}
+        for p in pids:
             try:
-                # Linux stat fields 14/15 (CPU), 22 (start time), 24 (RSS).
-                # comm can itself contain spaces and closing parentheses.
-                with open("/proc/%s/stat" % pid, "rb", buffering=0) as f:
-                    data = f.read(4096)
-                end = data.rindex(b")")
-                fields = data[end + 2:].split(None, 22)
-                if cpu:
-                    key = (pid, fields[19])
-                    ticks[key] = int(fields[11]) + int(fields[12])
-                    prev = self._prev_proc_cpu.get(key)
-                    if prev is None:
-                        continue
-                    value = 100.0 * (ticks[key] - prev) / CLK_TCK / dt / self.ncpu
-                    if value < 0.05:
-                        continue
-                else:
-                    value = int(fields[21]) * PAGE_SIZE
-                    if value <= 0:
-                        continue
-                names[pid] = data[data.index(b"(") + 1:end].decode("utf-8", "replace").strip()
-                values[pid] = value
-            except (OSError, ValueError, IndexError):
+                with open("/proc/%s/stat" % p, "rb") as f:
+                    data = f.read().decode("utf-8", "replace")
+                lp = data.find("(")
+                rp = data.rfind(")")
+                if lp < 0 or rp < 0:
+                    continue
+                comm = data[lp + 1:rp].strip()
+                rest = data[rp + 2:].split()
+                if len(rest) < 13:
+                    continue
+                names[p] = comm
+                ticks[p] = int(rest[11]) + int(rest[12])
+            except Exception:
                 continue
-        if cpu:
-            self.cpu_proc_ready = bool(self._prev_proc_cpu)
-            self._prev_proc_cpu = ticks
-            self.top_cpu = self._group(values, names)
-        else:
-            self.top_mem = self._group(values, names)
-            self._next_mem_scan = now + 2.0
+            try:
+                with open("/proc/%s/statm" % p, "rb") as f:
+                    fld = f.read().split()
+                r = int(fld[1]) * PAGE_SIZE
+                if r:
+                    rss[p] = r
+            except Exception:
+                pass
+
+        # per-process CPU% (normalised to the whole machine, like the hero %)
+        cpu = {}
+        self.cpu_proc_ready = bool(self._prev_proc_cpu)
+        if self._prev_proc_cpu:
+            ncpu = self.ncpu or 1
+            for p, t in ticks.items():
+                pt = self._prev_proc_cpu.get(p)
+                if pt is None:
+                    continue
+                d = t - pt
+                if d > 0:
+                    pct = 100.0 * d / CLK_TCK / dt / ncpu
+                    if pct >= 0.05:
+                        cpu[p] = pct
+        self._prev_proc_cpu = ticks
+
+        # per-process GPU memory from DRM fdinfo (amdgpu exposes
+        # drm-memory-vram / drm-memory-gtt per client; on unified-memory APUs
+        # both carve-outs live in system RAM, so add them together).
+        # Walking every process's fds is the costly part, so it is throttled.
+        # NVIDIA's fdinfo has no drm- keys at all — use NVML there instead.
+        self._gpu_tick += 1
+        if self._gpu_tick == 1 or self._gpu_tick % max(1, self.gpu_scan_interval) == 0:
+            gpu = {}
+            gpu_ok = False
+            if self.nvml is not None and self.nvml.lib is not None:
+                procs = self.nvml.read_procs()
+                gpu_ok = procs is not None
+                gpu = procs or {}
+                for p in gpu:
+                    if p not in names:
+                        nm = _read_text("/proc/%s/comm" % p, "")
+                        if nm:
+                            names[p] = nm
+            else:
+                for p in names:
+                    try:
+                        fds = os.listdir("/proc/%s/fd" % p)
+                    except Exception:
+                        continue
+                    clients = {}
+                    for fd in fds:
+                        try:
+                            tgt = os.readlink("/proc/%s/fd/%s" % (p, fd))
+                        except Exception:
+                            continue
+                        if "/dev/dri/" not in tgt:
+                            continue
+                        try:
+                            with open("/proc/%s/fdinfo/%s" % (p, fd)) as f:
+                                txt = f.read()
+                        except Exception:
+                            continue
+                        info = {}
+                        for line in txt.splitlines():
+                            k, sep, v = line.partition(":")
+                            k = k.strip()
+                            if sep and k.startswith("drm-"):
+                                info[k] = v.strip()
+                        if "drm-driver" not in info:
+                            continue
+                        gpu_ok = True
+                        cid = info.get("drm-client-id", fd)
+                        vram = self._drm_bytes(info.get("drm-memory-vram", info.get("drm-total-vram", "0")))
+                        gtt = self._drm_bytes(info.get("drm-memory-gtt", info.get("drm-total-gtt", "0")))
+                        # a process may keep several fds of the same DRM client;
+                        # count each client once (take the largest fd entry)
+                        cur = clients.get(cid, (0, 0))
+                        clients[cid] = (max(cur[0], vram), max(cur[1], gtt))
+                    if clients:
+                        gpu[p] = sum(v[0] + v[1] for v in clients.values())
+            self.gpu_proc_ok = gpu_ok
+            self.top_gpu = self._group(gpu, names)
+
+        self.top_mem = self._group(rss, names)
+        self.top_cpu = self._group(cpu, names)
 
     # -- sampling ----------------------------------------------------------- #
-    def update_sensors(self):
+    def update(self):
+        self._tick += 1
+
+        # CPU
+        cur = self._cpu_ticks()
+        total_d = idle_d = iow_d = 0
+        cores = []
+        for c, p in zip(cur, self.cpu_ticks):
+            d = [max(0, a - b) for a, b in zip(c, p)]
+            tot = sum(d)
+            idl = d[3] + d[4]
+            total_d += tot
+            idle_d += idl
+            iow_d += d[4]
+            cores.append(100.0 * (tot - idl) / tot if tot > 0 else 0.0)
+        self.cpu_ticks = cur
+        self.cpu_pct = 100.0 * (total_d - idle_d) / total_d if total_d > 0 else 0.0
+        self.iowait_pct = 100.0 * iow_d / total_d if total_d > 0 else 0.0
+        if len(cores) == self.ncpu:
+            self.cores = cores
+        self.hist_cpu.append(self.cpu_pct)
+
         # frequency
         fr = [x for x in (_read_int(p) for p in self.freq_paths) if x]
         if fr:
@@ -564,28 +631,14 @@ class Sampler:
             elif vu is not None and vt:
                 self.gpu_mem = (vu, vt)
 
-    def update(self, proc_mode="mem"):
-        # CPU
-        cur = self._cpu_ticks()
-        total_d = idle_d = iow_d = 0
-        cores = []
-        for c, p in zip(cur, self.cpu_ticks):
-            d = [max(0, a - b) for a, b in zip(c, p)]
-            tot = sum(d)
-            idl = d[3] + d[4]
-            total_d += tot
-            idle_d += idl
-            iow_d += d[4]
-            cores.append(100.0 * (tot - idl) / tot if tot > 0 else 0.0)
-        self.cpu_ticks = cur
-        self.cpu_pct = 100.0 * (total_d - idle_d) / total_d if total_d > 0 else 0.0
-        self.iowait_pct = 100.0 * iow_d / total_d if total_d > 0 else 0.0
-        if len(cores) == self.ncpu:
-            self.cores = cores
-        self.hist_cpu.append(self.cpu_pct)
-
-        if proc_mode is not None:
-            self.update_sensors()
+        if self.nvml is not None and self.nvml.lib is not None:
+            pct, temp, power, clk, mem = self.nvml.read()
+            self.gpu_pct = pct
+            self.gpu_temp = temp
+            self.gpu_power = power
+            self.gpu_clk_ghz = clk
+            self.gpu_unified = self.nvml.unified
+            self.gpu_mem = mem
 
         # memory
         mi = {}
@@ -620,6 +673,16 @@ class Sampler:
             self.disk_pct = 100.0 * (dt - df) / dt if dt else 0.0
         except Exception:
             pass
+        if self.disk2_mount:
+            try:
+                sv = os.statvfs(self.disk2_mount)
+                dt = sv.f_blocks * sv.f_frsize
+                df = sv.f_bavail * sv.f_frsize
+                self.disk2_total = dt
+                self.disk2_free = df
+                self.disk2_pct = 100.0 * (dt - df) / dt if dt else 0.0
+            except Exception:
+                self.disk2_mount = None
 
         # load / threads
         la = _read_text("/proc/loadavg", "0 0 0 0/0 0").split()
@@ -661,7 +724,110 @@ class Sampler:
         self._last_io_t = now2
 
         # process table
-        self.update_processes(proc_mode)
+        self._scan_procs()
+
+
+# --------------------------------------------------------------------------- #
+#  NVIDIA GPU via NVML (ctypes, stdlib only; used when amdgpu sysfs is absent)
+# --------------------------------------------------------------------------- #
+class NvmlGpu:
+    def __init__(self):
+        import ctypes
+        self._ct = ctypes
+        self.lib = None
+        self.handle = None
+        self.unified = False
+
+        class Util(ctypes.Structure):
+            _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+        class Mem(ctypes.Structure):
+            _fields_ = [("total", ctypes.c_ulonglong),
+                        ("free", ctypes.c_ulonglong),
+                        ("used", ctypes.c_ulonglong)]
+
+        class ProcInfo(ctypes.Structure):
+            _fields_ = [("pid", ctypes.c_uint),
+                        ("used", ctypes.c_ulonglong),
+                        ("gpu_inst", ctypes.c_uint),
+                        ("compute_inst", ctypes.c_uint)]
+
+        self._Util, self._Mem, self._ProcInfo = Util, Mem, ProcInfo
+        try:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+            if lib.nvmlInit_v2() != 0:
+                return
+            h = ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(h)) != 0:
+                lib.nvmlShutdown()
+                return
+        except Exception:
+            return
+        self.lib, self.handle = lib, h
+        # Unified-memory SoCs (e.g. Grace-Blackwell GB10) do not support
+        # memory info queries; treat them like APUs — no separate VRAM.
+        m = Mem()
+        self.unified = (lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(m)) != 0
+                        or m.total == 0)
+
+    def read(self):
+        """Return (pct, temp_c, power_w, clk_ghz, (used, total) or None)."""
+        ct, lib, h = self._ct, self.lib, self.handle
+        pct = temp = power = clk = mem = None
+        u = self._Util()
+        if lib.nvmlDeviceGetUtilizationRates(h, ct.byref(u)) == 0:
+            pct = float(u.gpu)
+        t = ct.c_uint()
+        if lib.nvmlDeviceGetTemperature(h, 0, ct.byref(t)) == 0:  # NVML_TEMPERATURE_GPU
+            temp = float(t.value)
+        p = ct.c_uint()
+        if lib.nvmlDeviceGetPowerUsage(h, ct.byref(p)) == 0:
+            power = p.value / 1000.0
+        c = ct.c_uint()
+        if lib.nvmlDeviceGetClockInfo(h, 1, ct.byref(c)) == 0:  # NVML_CLOCK_SM
+            clk = c.value / 1000.0
+        if not self.unified:
+            m = self._Mem()
+            if lib.nvmlDeviceGetMemoryInfo(h, ct.byref(m)) == 0 and m.total:
+                mem = (m.used, m.total)
+        return pct, temp, power, clk, mem
+
+    def read_procs(self):
+        """{pid_str: gpu_bytes} from compute+graphics process lists; None if unsupported."""
+        ct, lib, h = self._ct, self.lib, self.handle
+        out = {}
+        ok = False
+        try:
+            fns = (lib.nvmlDeviceGetComputeRunningProcesses_v2,
+                   lib.nvmlDeviceGetGraphicsRunningProcesses_v2)
+        except AttributeError:
+            return None
+        for fn in fns:
+            n = ct.c_uint(0)
+            r = fn(h, ct.byref(n), None)
+            if r not in (0, 7):  # 7 = NVML_ERROR_INSUFFICIENT_SIZE (sizing call)
+                continue
+            ok = True
+            if n.value == 0:
+                continue
+            arr = (self._ProcInfo * n.value)()
+            if fn(h, ct.byref(n), arr) != 0:
+                continue
+            for i in range(n.value):
+                e = arr[i]
+                if e.used != (1 << 64) - 1:  # NVML_VALUE_NOT_AVAILABLE
+                    p = str(e.pid)
+                    # same pid can appear in both lists — count its memory once
+                    out[p] = max(out.get(p, 0), e.used)
+        return out if ok else None
+
+    def close(self):
+        if self.lib is not None:
+            try:
+                self.lib.nvmlShutdown()
+            except Exception:
+                pass
+            self.lib = None
 
 
 # --------------------------------------------------------------------------- #
@@ -785,6 +951,7 @@ class MonitorWidget(Gtk.Window):
         self.card_h = self.CH_MINI if self.collapsed else self.ch_full
 
         self.sampler = Sampler()
+        self.sampler.gpu_scan_interval = 1 if self.proc_mode == "gpu" else 5
         self.net_scale = 64.0 * 1024.0
         self.hover_btn = None
         self.pressed_btn = None
@@ -919,9 +1086,6 @@ class MonitorWidget(Gtk.Window):
         self.collapsed = not self.collapsed
         self.card_h = self.CH_MINI if self.collapsed else self.ch_full
         self.resize(self.M * 2 + self.CW, self.M * 2 + self.card_h)
-        if not self.collapsed:
-            self.sampler.update_sensors()
-        self.sampler.update_processes(None if self.collapsed else self.proc_mode)
         self.save_state()
         self.queue_draw()
 
@@ -954,7 +1118,7 @@ class MonitorWidget(Gtk.Window):
     # -- timers ------------------------------------------------------------- #
     def tick(self):
         try:
-            self.sampler.update(None if self.collapsed else self.proc_mode)
+            self.sampler.update()
             s = self.sampler
             peak = max(s.net_down, s.net_up)
             self.net_scale = max(peak, self.net_scale * 0.985, 64.0 * 1024.0)
@@ -1074,9 +1238,11 @@ class MonitorWidget(Gtk.Window):
                 if mode == "gpu" and not self.sampler.gpu_proc_ok:
                     return
                 self.proc_mode = mode
+                self.sampler.gpu_scan_interval = 1 if mode == "gpu" else 5
                 self.save_state()
                 self.queue_draw()
-                self.sampler.update_processes(mode)
+                if mode == "gpu":
+                    self.tick()
 
     # -- context menu ------------------------------------------------------- #
     def show_menu(self, event):
@@ -1571,17 +1737,20 @@ class MonitorWidget(Gtk.Window):
         th = 66.0
         ty = 508.0
         # disk tile
-        d_c1, d_c2 = _state_colors("disk", s.disk_pct)
-        warn = s.disk_pct >= 90
-        big_col = rgba(d_c1, 0.98) if s.disk_pct >= 80 else rgba(TEXT, 0.97)
-        self._draw_tile(
-            cr, PAD, ty, tw, th,
-            "磁盘 /",
-            ("NVMe %.0f°C" % s.disk_temp) if s.disk_temp is not None else "",
-            "%.0f%%" % s.disk_pct,
-            "可用 " + _fmt_disk(s.disk_free),
-            s.disk_pct, d_c1, d_c2, big_col,
-        )
+        if s.disk2_mount:
+            self._draw_disk2_tile(cr, PAD, ty, tw, th)
+        else:
+            d_c1, d_c2 = _state_colors("disk", s.disk_pct)
+            warn = s.disk_pct >= 90
+            big_col = rgba(d_c1, 0.98) if s.disk_pct >= 80 else rgba(TEXT, 0.97)
+            self._draw_tile(
+                cr, PAD, ty, tw, th,
+                "磁盘 /",
+                ("NVMe %.0f°C" % s.disk_temp) if s.disk_temp is not None else "",
+                "%.0f%%" % s.disk_pct,
+                "可用 " + _fmt_disk(s.disk_free),
+                s.disk_pct, d_c1, d_c2, big_col,
+            )
         # gpu tile
         gx = PAD + tw + 10
         g_pct = s.gpu_pct if s.gpu_pct is not None else 0.0
@@ -1716,6 +1885,30 @@ class MonitorWidget(Gtk.Window):
             pct = 100.0 * v / vmax
             self._bar(cr, PAD, yi + 20.0, IW, 3.5, pct, c1, c2, alpha=0.92 if i == 0 else 0.58)
 
+    def _draw_disk2_tile(self, cr, x, y, w, h):
+        s = self.sampler
+        _rrect(cr, x, y, w, h, 12)
+        cr.set_source_rgba(1, 1, 1, 0.045)
+        cr.fill()
+        _rrect(cr, x + 0.5, y + 0.5, w - 1, h - 1, 11.5)
+        cr.set_line_width(1.0)
+        cr.set_source_rgba(1, 1, 1, 0.055)
+        cr.stroke()
+        _text(cr, "磁盘", x + 11, y + 19, 10.5, rgba(TEXT3, 0.55), 500)
+        if s.disk_temp is not None:
+            _text(cr, "NVMe %.0f°C" % s.disk_temp, x + w - 11, y + 19, 10.0, rgba(TEXT3, 0.48), 400, "r")
+        rows = (("/", s.disk_pct, s.disk_free),
+                (s.disk2_mount, s.disk2_pct, s.disk2_free))
+        for i, (mp, pct, free) in enumerate(rows):
+            base = y + 38 + i * 18
+            c1, c2 = _state_colors("disk", pct)
+            col = rgba(c1, 0.98) if pct >= 80 else rgba(TEXT, 0.93)
+            lbl = _fit_text(cr, mp, 10.0, 500, 44.0)
+            lw = _text(cr, lbl, x + 11, base, 10.0, rgba(TEXT2, 0.75), 500)
+            _text(cr, "%.0f%%" % pct, x + 11 + lw + 5, base, 10.5, col, 600)
+            _text(cr, "可用 " + _fmt_disk(free), x + w - 11, base, 9.5, rgba(TEXT3, 0.50), 400, "r")
+            self._bar(cr, x + 11, base + 4, w - 22, 3.0, pct, c1, c2)
+
     def _draw_tile(self, cr, x, y, w, h, title, right_top, big, right_main, pct, c1, c2, big_color):
         _rrect(cr, x, y, w, h, 12)
         cr.set_source_rgba(1, 1, 1, 0.045)
@@ -1773,6 +1966,8 @@ def main():
     GLib.timeout_add(300, lambda: (win.tick(), False)[1])
     GLib.timeout_add(MonitorWidget.STEP, win.tick)
     Gtk.main()
+    if win.sampler.nvml is not None:
+        win.sampler.nvml.close()
     return 0
 
 
