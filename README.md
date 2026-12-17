@@ -127,7 +127,7 @@ renderer/renderer.js  渲染逻辑：曲线路径、环形进度、核心热力�
 run.bat               一键安装依赖并启动
 ```
 
-Linux 原版文件（`monitor_widget.py`、`run.sh`、`install.sh`）保持原样，未做任何改动。
+Linux 版独立运行，使用 `monitor_widget.py`、`run.sh` 和 `install.sh`，无需 Electron。
 
 ---
 
@@ -150,7 +150,8 @@ Linux 原版文件（`monitor_widget.py`、`run.sh`、`install.sh`）保持原�
   - **内存**：按进程常驻内存（RSS）聚合；
   - **显卡**：按进程占用的 GPU 内存聚合，数据来自 `/proc/<pid>/fdinfo` 的 DRM 字段（`drm-memory-vram` + `drm-memory-gtt`，统一内存机型上两者都来自系统内存，所以合并计算）；显卡驱动没有暴露 per-process 数据时该标签自动隐藏；
   - **CPU**：按两次采样的 CPU 时间差计算占整机百分比。
-- **轻量**：单文件 Python，纯 `/proc` + `/sys` 读取，1 Hz 刷新，无后台守护进程。进程表扫描约 25ms/次，GPU fdinfo 扫描较重（约 60ms），因此非显卡视图下每 5 秒扫一次、切到显卡视图时每秒扫一次。
+- **轻量**：主要指标每秒刷新。只采集当前显示的排行，内存排行每 2 秒更新，CPU 排行每秒更新。切到显卡排行时立即查找 GPU 客户端，之后每秒更新已知客户端的占用，每 5 秒查找新增客户端。收起时暂停进程排行、频率和温度等传感器采集。
+- **显卡标签**：首次展开时检测驱动是否提供进程数据，未检测到时约每分钟重试一次。
 - **自适应高度**：屏幕工作区较矮时进程列表自动减为 3 行 / 2 行，保证卡片不超出屏幕。
 - **交互**：拖动移动并记忆位置、置顶 / 贴桌面切换、收起为迷你条、右键菜单、开机自启。
 - **统一配色**：深色玻璃拟态卡片，≤75% 冷色（青 / 紫 / 绿），≥75% 琥珀，≥90% 红色。
@@ -208,7 +209,7 @@ cd desktop-monitor-widget
 | 磁盘 | `statvfs("/")` |
 | 显卡占用 / 频率 | `/sys/class/drm/card*/device/gpu_busy_percent`、`hwmon/freq1_input` |
 | 显存（仅独显） | `mem_info_vram_used` / `mem_info_vram_total` |
-| 进程内存 / CPU | `/proc/<pid>/stat`、`/proc/<pid>/statm`（按进程名聚合） |
+| 进程内存 / CPU | `/proc/<pid>/stat`（按进程名聚合） |
 | 进程 GPU 内存 | `/proc/<pid>/fdinfo/*`（进程打开的 `/dev/dri/*` fd 中的 `drm-memory-vram` / `drm-memory-gtt`，按 DRM client 去重） |
 | 磁盘读写速度 | `/proc/diskstats`（自动挑选根分区所在的物理磁盘） |
 | I/O 等待 | `/proc/stat` 的 `iowait` 计数 |
