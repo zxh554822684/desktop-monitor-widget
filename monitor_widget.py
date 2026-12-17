@@ -246,6 +246,7 @@ class Sampler:
         self._gpu_fds = {}
         self._next_gpu_scan = 0.0
         self._next_mem_scan = 0.0
+        self._next_disk_temp = 0.0
         self._proc_mode = None
         self._prev_proc_cpu = {}
         self._last_proc_t = time.monotonic()
@@ -579,7 +580,7 @@ class Sampler:
             self._next_mem_scan = now + 2.0
 
     # -- sampling ----------------------------------------------------------- #
-    def update_sensors(self):
+    def update_sensors(self, force=False):
         # frequency
         fr = [x for x in (_read_int(p) for p in self.freq_paths) if x]
         if fr:
@@ -598,8 +599,13 @@ class Sampler:
         self.gpu_temp = t / 1000.0 if t else None
         pw = _read_int(self.p_gpu_power) if self.p_gpu_power else None
         self.gpu_power = pw / 1e6 if pw else None
-        t = _read_int(self.p_disk_temp) if self.p_disk_temp else None
-        self.disk_temp = t / 1000.0 if t else None
+        # NVMe temp is an admin command (~2 ms per read) and drifts slowly;
+        # poll it every 5 s instead of every tick.
+        now = time.monotonic()
+        if force or now >= self._next_disk_temp:
+            t = _read_int(self.p_disk_temp) if self.p_disk_temp else None
+            self.disk_temp = t / 1000.0 if t else None
+            self._next_disk_temp = now + 5.0
         b = _read_int(self.p_gpu_busy) if self.p_gpu_busy else None
         self.gpu_pct = float(b) if b is not None else None
         c = _read_int(self.p_gpu_clk) if self.p_gpu_clk else None
@@ -674,37 +680,39 @@ class Sampler:
         self.swap_total = st * kb2gb
         self.swap_used = (st - sf) * kb2gb
 
-        # disk
-        try:
-            sv = os.statvfs("/")
-            dt = sv.f_blocks * sv.f_frsize
-            df = sv.f_bavail * sv.f_frsize
-            self.disk_total = dt
-            self.disk_free = df
-            self.disk_pct = 100.0 * (dt - df) / dt if dt else 0.0
-        except Exception:
-            pass
-        if self.disk2_mount:
+        # disk space and load are hidden on the collapsed pill — skip them
+        if proc_mode is not None:
+            # disk
             try:
-                sv = os.statvfs(self.disk2_mount)
+                sv = os.statvfs("/")
                 dt = sv.f_blocks * sv.f_frsize
                 df = sv.f_bavail * sv.f_frsize
-                self.disk2_total = dt
-                self.disk2_free = df
-                self.disk2_pct = 100.0 * (dt - df) / dt if dt else 0.0
+                self.disk_total = dt
+                self.disk_free = df
+                self.disk_pct = 100.0 * (dt - df) / dt if dt else 0.0
             except Exception:
-                self.disk2_mount = None
+                pass
+            if self.disk2_mount:
+                try:
+                    sv = os.statvfs(self.disk2_mount)
+                    dt = sv.f_blocks * sv.f_frsize
+                    df = sv.f_bavail * sv.f_frsize
+                    self.disk2_total = dt
+                    self.disk2_free = df
+                    self.disk2_pct = 100.0 * (dt - df) / dt if dt else 0.0
+                except Exception:
+                    self.disk2_mount = None
 
-        # load / threads
-        la = _read_text("/proc/loadavg", "0 0 0 0/0 0").split()
-        try:
-            self.load1 = float(la[0]) if la else 0.0
-        except Exception:
-            self.load1 = 0.0
-        try:
-            self.threads = int(la[3].split("/")[1])
-        except Exception:
-            self.threads = 0
+            # load / threads
+            la = _read_text("/proc/loadavg", "0 0 0 0/0 0").split()
+            try:
+                self.load1 = float(la[0]) if la else 0.0
+            except Exception:
+                self.load1 = 0.0
+            try:
+                self.threads = int(la[3].split("/")[1])
+            except Exception:
+                self.threads = 0
 
         # network
         nb = self._net_bytes()
@@ -724,15 +732,19 @@ class Sampler:
         self.hist_up.append(self.net_up)
         self.iface = self._primary_iface(nb)
 
-        # disk I/O throughput
-        now2 = time.monotonic()
-        cur_disk = self._disk_sectors()
-        if cur_disk and self._prev_disk:
-            dt2 = max(0.05, now2 - self._last_io_t)
-            self.disk_read_bps = max(0, cur_disk[0] - self._prev_disk[0]) * 512.0 / dt2
-            self.disk_write_bps = max(0, cur_disk[1] - self._prev_disk[1]) * 512.0 / dt2
-        self._prev_disk = cur_disk
-        self._last_io_t = now2
+        # disk I/O throughput (hidden on the collapsed pill)
+        if proc_mode is not None:
+            now2 = time.monotonic()
+            cur_disk = self._disk_sectors()
+            if cur_disk and self._prev_disk:
+                dt2 = max(0.05, now2 - self._last_io_t)
+                self.disk_read_bps = max(0, cur_disk[0] - self._prev_disk[0]) * 512.0 / dt2
+                self.disk_write_bps = max(0, cur_disk[1] - self._prev_disk[1]) * 512.0 / dt2
+            self._prev_disk = cur_disk
+            self._last_io_t = now2
+        else:
+            # re-baseline on expand so the first rate isn't averaged over the pause
+            self._prev_disk = None
 
         # process table
         self.update_processes(proc_mode)
@@ -1097,7 +1109,7 @@ class MonitorWidget(Gtk.Window):
         self.card_h = self.CH_MINI if self.collapsed else self.ch_full
         self.resize(self.M * 2 + self.CW, self.M * 2 + self.card_h)
         if not self.collapsed:
-            self.sampler.update_sensors()
+            self.sampler.update_sensors(force=True)
         self.sampler.update_processes(None if self.collapsed else self.proc_mode)
         self.save_state()
         self.queue_draw()
